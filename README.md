@@ -11,3 +11,10 @@ Settings contains light/dark themes and JSON export/import. Existing v0.2 links 
 Replace index.html, style.css, app.js, and manifest.json inside your existing installed extension folder with this archive's extension files. Reload at chrome://extensions or brave://extensions, then open a new tab. Keep the extension folder in place. No server or build step required.
 
 Native Open all works inside the extension: it reuses exact matching URLs in the current window, leaves pinned tabs and unrelated groups alone, and creates a tab group. Web preview opens individual links only.
+
+## Install (fresh)
+
+1. Clone or download this repo.
+2. Open `chrome://extensions` (or `brave://extensions`) and enable Developer mode.
+3. Click **Load unpacked** and select the `extension/` folder in this repo.
+4. Open a new tab. Keep the folder in place — moving it changes the extension ID and orphans stored data, so export your JSON backup before relocating.
