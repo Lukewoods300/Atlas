@@ -1,0 +1,21 @@
+# --- added by upload-projects.sh ---
+.DS_Store
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.log
+dist/
+build/
+.build/
+DerivedData/
+.next/
+coverage/
+*.key
+*.pem
+credentials.json
+token.json
