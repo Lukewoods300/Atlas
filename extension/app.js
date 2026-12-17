@@ -180,66 +180,11 @@ const motion = `
 
 function render() {
   document.body.classList.toggle('dark', data.theme === 'dark');
-  $('#app').innerHTML = `
-    <div class="shell">
-      <aside class="sidebar">
-        <button class="brand" data-page="home" aria-label="Atlas home">
-          ${icon('atlas')}<span>Atlas</span><span class="brand-tag">0.3</span>
-        </button>
-        ${nav('home', 'Home', 'home')}
-        <div class="navsection">
-          <span>Categories</span>
-          <button class="iconbutton" data-add-category aria-label="Add category">${icon('plus')}</button>
-        </div>
-        <div class="categories">
-          ${data.categories
-            .map(
-              c => `
-            <div class="category">
-              <div class="categoryhead">
-                ${nav(c.id, c.title)}
-                <button class="iconbutton" data-category="${c.id}" aria-label="Edit ${esc(c.title)}">${icon('edit')}</button>
-              </div>
-              <div class="children">
-                ${data.collections.filter(x => x.categoryId === c.id).map(x => nav(x.id, x.title)).join('')}
-              </div>
-            </div>`
-            )
-            .join('')}
-        </div>
-        <div class="sidebarfooter">
-          <button class="nav" data-settings>${icon('settings')}Settings</button>
-        </div>
-      </aside>
-      <div class="workspace">
-        <header class="header">
-          <div class="headtitle">
-            <button class="iconbutton mobilemenu" id="mobile" aria-label="Navigation">${icon('menu')}</button>
-            <div>
-              <div class="eyebrow">Atlas // Workspace</div>
-              <h1 id="pagetitle">${esc(title())}</h1>
-            </div>
-          </div>
-          ${motion}
-          <div class="headtools">
-            <div class="searchwrap">
-              ${icon('search')}
-              <input class="search" id="search" type="search" aria-label="Search Atlas" placeholder="Search" value="${esc(query)}">
-              <kbd>/</kbd>
-            </div>
-            <button class="iconbutton" id="toggleNotes" aria-label="${data.notesHidden ? 'Show' : 'Hide'} notes" aria-pressed="${!data.notesHidden}">
-              ${icon('note')}
-            </button>
-          </div>
-        </header>
-        <div class="body">
-          <main class="content" id="content">${content()}</main>
-          ${data.notesHidden ? '' : notesPanel()}
-        </div>
-      </div>
-    </div>`;
-  bind();
+  const categoryMarkup = data.categories.map((c,i) => '<div class="category"><div class="categoryhead">'+nav(c.id,c.title)+'<button class="iconbutton rail-edit" data-category="'+c.id+'" aria-label="Edit '+esc(c.title)+'">'+icon('edit')+'</button></div><div class="children">'+data.collections.filter(x=>x.categoryId===c.id).map(x=>nav(x.id,x.title)).join('')+'</div></div>').join('');
+  $('#app').innerHTML = `<div class="instrument-shell"><header class="control-strip"><button class="brand" data-page="home" aria-label="Atlas home">${icon('atlas')}<span>ATLAS</span><small>PERSONAL SYSTEMS</small></button><div class="strip-divider"></div><div class="strip-context"><span class="live-dot"></span><span>ATLAS / ${esc(title()).toUpperCase()}</span><small>LOCAL WORKSPACE</small></div><div class="searchwrap">${icon('search')}<input class="search" id="search" type="search" aria-label="Search Atlas" placeholder="SEARCH INDEX" value="${esc(query)}"><kbd>/</kbd></div><div class="strip-telemetry"><span class="telemetry-label">LOCAL TIME</span><strong id="clock">--:--:--</strong><small id="date">---</small></div><button class="hardware-button" id="toggleNotes" aria-label="Toggle notes" aria-pressed="${!data.notesHidden}">${icon('note')}<span>NOTES</span></button><button class="hardware-button" data-settings>${icon('settings')}<span>CONFIG</span></button></header><div class="instrument-body"><aside class="instrument-rail"><div class="rail-mark">NAV<span>01</span></div>${nav('home','Home','home')}<div class="rail-rule"></div><div class="rail-caption">CATEGORIES</div><div class="categories">${categoryMarkup}</div><button class="rail-add" data-add-category>${icon('plus')}<span>NEW CATEGORY</span></button><div class="rail-bottom"><span>SYS</span><b>ONLINE</b></div></aside><main class="main-stage"><div class="stage-heading"><div><div class="eyebrow">PERSONAL INFORMATION SYSTEM <span>// 0.4</span></div><h1 id="pagetitle">${esc(title())}</h1></div><div class="stage-actions">${page !== 'home' && data.collections.some(c=>c.id===page) && ext ? '<button class="hardware-button" id="launch">OPEN ALL ↗</button>' : ''}<button class="hardware-button" id="addCollection">+ COLLECTION</button><button class="hardware-button primary" id="addLink">+ LINK</button></div></div><div class="stage-rule"><span></span><small>INTERFACE / ${String(data.links.length).padStart(3,'0')} ASSETS INDEXED</small><i></i></div><section class="content" id="content">${content()}</section>${data.notesHidden ? '' : notesPanel()}</main></div></div>`;
+  bind(); updateClock();
 }
+function updateClock(){const n=new Date();if($('#clock'))$('#clock').textContent=n.toLocaleTimeString([],{hour12:false});if($('#date'))$('#date').textContent=n.toLocaleDateString([],{weekday:'short',month:'short',day:'2-digit',year:'numeric'}).toUpperCase();}
 
 function colcard(c) {
   return `
@@ -264,28 +209,12 @@ function linkcard(l) {
 }
 
 function content() {
-  if (query) return searchResults();
-  const col = data.collections.find(c => c.id === page);
-  const cat = data.categories.find(c => c.id === page);
-  const collections = col ? [] : data.collections.filter(c => (cat ? c.categoryId === cat.id : c.categoryId === null));
-  const links = data.links.filter(l => l.collectionId === (col?.id || null));
-
-  return `
-    <div class="toolbar">
-      ${col ? `${ext ? '<button id="launch">Open all</button>' : ''}<button data-collection="${col.id}">Edit</button>` : cat ? `<button data-category="${cat.id}">Edit</button>` : ''}
-      ${!col ? '<button id="addCollection">+ Collection</button>' : ''}
-      ${!cat ? '<button class="primary" id="addLink">+ Link</button>' : ''}
-    </div>
-    ${
-      collections.length
-        ? `<h2 class="sectionlabel">Collections <span class="sectioncount">${collections.length}</span></h2><div class="grid">${collections.map(colcard).join('')}</div>`
-        : ''
-    }
-    ${
-      !cat && links.length
-        ? `<h2 class="sectionlabel">Links <span class="sectioncount">${links.length}</span></h2><div class="grid">${links.map(linkcard).join('')}</div>`
-        : ''
-    }`;
+  if(query)return searchResults();
+  const col=data.collections.find(c=>c.id===page),cat=data.categories.find(c=>c.id===page);
+  const collections=col?[]:data.collections.filter(c=>(cat?c.categoryId===cat.id:c.categoryId===null));
+  const links=data.links.filter(l=>l.collectionId===(col?.id||null));
+  if(page==='home'&&!data.collections.length&&!data.links.length)return `<div class="home-instrument"><section class="hero-console"><div class="hero-copy"><div class="micro-label"><span class="live-dot"></span> SYSTEM READY / NO DATA LOSS</div><div class="hero-kicker">YOUR PERSONAL<br>INFORMATION SYSTEM</div><h2>Make space<br>for <em>discovery.</em></h2><p>Build a launch surface for the places, tools, and ideas you return to.</p><div class="hero-commands"><button class="hardware-button primary" id="heroAddLink">ADD FIRST LINK ↗</button><button class="hardware-button" id="heroAddCollection">CREATE COLLECTION</button></div></div><div class="orbital-instrument"><svg viewBox="0 0 320 320" aria-hidden="true"><circle cx="160" cy="160" r="116" class="orbit orbit-dash"/><circle cx="160" cy="160" r="91" class="orbit"/><circle cx="160" cy="160" r="64" class="orbit orbit-dash"/><ellipse cx="160" cy="160" rx="47" ry="132" transform="rotate(42 160 160)" class="orbit"/><ellipse cx="160" cy="160" rx="132" ry="47" transform="rotate(-28 160 160)" class="orbit orbit-faint"/><path d="M160 18v27M160 275v27M18 160h27M275 160h27M160 64v192M64 160h192" class="orbit-strong"/><circle cx="160" cy="160" r="5" class="orbit-core"/><circle cx="250" cy="74" r="4" class="orbit-node"/></svg><div class="orbit-readout"><span>ATLAS CORE</span><b>00 / 00</b><small>AWAITING INPUT</small></div><div class="orbit-coord">X 000.00<br>Y 000.00</div></div><div class="hero-foot"><span>FIG 01 / ORBITAL INDEX</span><span>OPTICAL NAVIGATION SYSTEM</span></div></section><section class="command-grid"><div class="command-head"><div><span class="micro-label">QUICK ACCESS / 000</span><h3>Launch bays</h3></div><span class="command-hint">EMPTY SLOTS READY FOR CONFIGURATION</span></div><div class="launch-bays">${[1,2,3].map(n=>`<article class="launch-bay"><div class="bay-index">0${n}</div><div class="bay-symbol">${['↗','⌘','◎'][n-1]}</div><div class="bay-copy"><b>UNASSIGNED BAY</b><span>Configure a collection or add a link</span></div><button class="bay-action" data-bay="${n}" aria-label="Configure launch bay ${n}">+</button><div class="bay-status">STANDBY</div></article>`).join('')}</div></section><section class="empty-telemetry"><div><span class="micro-label">SYSTEM TELEMETRY</span><b>LOCAL / PRIVATE</b><small>All data remains in this browser profile.</small></div><div><span class="micro-label">INDEX STATUS</span><b>0 COLLECTIONS // 0 LINKS</b><small>Awaiting your first saved destination.</small></div><div><span class="micro-label">INPUT CHANNEL</span><b>SEARCH / COMMAND</b><small>Press <kbd>/</kbd> to search your Atlas.</small></div></section></div>`;
+  return `<div class="toolbar">${col?`${ext?'<button id="launch" class="hardware-button">OPEN ALL ↗</button>':''}<button data-collection="${col.id}" class="hardware-button">EDIT COLLECTION</button>`:cat?`<button data-category="${cat.id}" class="hardware-button">EDIT CATEGORY</button>`:''}${!col?'<button id="addCollection" class="hardware-button">+ COLLECTION</button>':''}${!cat?'<button id="addLink" class="hardware-button primary">+ LINK</button>':''}</div>${collections.length?`<h2 class="sectionlabel">COLLECTIONS <span class="sectioncount">${collections.length}</span></h2><div class="grid">${collections.map(colcard).join('')}</div>`:''}${!cat&&links.length?`<h2 class="sectionlabel">LINKS <span class="sectioncount">${links.length}</span></h2><div class="grid">${links.map(linkcard).join('')}</div>`:''}${!collections.length&&!links.length?'<div class="empty-panel"><span class="micro-label">NO ASSETS IN THIS SECTOR</span><h2>Nothing indexed here yet.</h2><p>Add a collection or link to populate this workspace.</p></div>':''}`;
 }
 
 function searchResults() {
@@ -594,6 +523,9 @@ function bindContent() {
 
 function bind() {
   bindContent();
+  if ($('#heroAddLink')) $('#heroAddLink').onclick=()=>linkEditor();
+  if ($('#heroAddCollection')) $('#heroAddCollection').onclick=()=>collectionEditor();
+  document.querySelectorAll('[data-bay]').forEach(b=>b.onclick=()=>Number(b.dataset.bay)===1?collectionEditor():linkEditor());
   document.querySelectorAll('[data-add-category]').forEach(b => (b.onclick = () => categoryEditor()));
   document.querySelectorAll('[data-settings]').forEach(b => (b.onclick = settings));
   $('#mobile').onclick = mobileNav;
@@ -744,4 +676,5 @@ async function init() {
   render();
 }
 
+setInterval(updateClock,1000);
 init();
