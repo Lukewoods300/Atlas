@@ -5,6 +5,9 @@ const KEY = 'atlas-minimal-v1';
 // Layout and weather cache live outside KEY so the data model and export format stay unchanged.
 const UI_KEY = 'atlas-ui-v1';
 const WX_KEY = 'atlas-weather-v1';
+// Shared-storage link state (which parts of the shared files this browser last agreed on).
+const SYNC_KEY = 'atlas-sync-v1';
+const NOTES_MAX = 200000;
 const ext = !!globalThis.chrome?.runtime?.id;
 
 const uuid = () =>
@@ -52,7 +55,9 @@ const store = {
     } catch {}
   }
 };
-const empty = () => ({ version: 2, categories: [], collections: [], links: [], notes: [], theme: 'light', notesHidden: true, notesWidth: 290 });
+// v3: notes is one string (the shared notes.md). Panel layout lives in `ui`, per browser.
+// Internal keys keep the older "categories"/"categoryId" names so existing backups still import; the UI calls them Pages.
+const empty = () => ({ version: 3, categories: [], collections: [], links: [], notes: '', theme: 'light' });
 
 let data = empty();
 let page = 'home';
@@ -70,40 +75,49 @@ function url(s) {
   }
 }
 
-function migrate(d) {
-  if (d?.version !== 1) return d;
-  const next = empty();
-  next.theme = d.theme;
-  const groups = new Map();
-  for (const l of d.links || []) {
-    if (l.group && !groups.has(l.group)) {
-      const id = uuid();
-      groups.set(l.group, id);
-      next.collections.push({ id, title: l.group, categoryId: null });
-    }
-    next.links.push({ id: l.id, title: l.title, url: l.url, collectionId: groups.get(l.group) || null });
+function mergeNotes(d) {
+  const titles = new Map([['home', 'Home']]);
+  for (const x of [...(Array.isArray(d.categories) ? d.categories : []), ...(Array.isArray(d.collections) ? d.collections : [])]) {
+    if (x && typeof x.id === 'string') titles.set(x.id, String(x.title ?? ''));
   }
-  return next;
+  const list = (Array.isArray(d.notes) ? d.notes : []).filter(n => n && typeof n.text === 'string' && n.text.trim());
+  return list
+    .map(n => (list.length === 1 && n.page === 'home' ? n.text : `# ${titles.get(n.page) || 'Notes'}\n\n${n.text}`))
+    .join('\n\n');
+}
+
+function migrate(d) {
+  if (d?.version === 1) {
+    const next = empty();
+    next.theme = d.theme;
+    const groups = new Map();
+    for (const l of d.links || []) {
+      if (l.group && !groups.has(l.group)) {
+        const id = uuid();
+        groups.set(l.group, id);
+        next.collections.push({ id, title: l.group, categoryId: null });
+      }
+      next.links.push({ id: l.id, title: l.title, url: l.url, collectionId: groups.get(l.group) || null });
+    }
+    return next;
+  }
+  if (d?.version === 2) {
+    const { notesHidden, notesWidth, ...rest } = d;
+    return { ...rest, version: 3, notes: mergeNotes(d) };
+  }
+  return d;
 }
 
 function valid(raw) {
   const d = migrate(raw);
-  if (
-    !d ||
-    d.version !== 2 ||
-    !['light', 'dark'].includes(d.theme) ||
-    typeof d.notesHidden !== 'boolean' ||
-    !Number.isFinite(d.notesWidth) ||
-    d.notesWidth < 220 ||
-    d.notesWidth > 480
-  ) {
+  if (!d || d.version !== 3 || !['light', 'dark'].includes(d.theme) || typeof d.notes !== 'string' || d.notes.length > 2000000) {
     throw Error('Invalid backup');
   }
-  for (const k of ['categories', 'collections', 'links', 'notes']) {
+  for (const k of ['categories', 'collections', 'links']) {
     if (!Array.isArray(d[k]) || d[k].length > 5000) throw Error('Invalid backup');
     const ids = new Set();
     for (const x of d[k]) {
-      if (typeof x.id !== 'string' || !/^[-a-zA-Z0-9]{1,100}$/.test(x.id) || ids.has(x.id)) {
+      if (!x || typeof x.id !== 'string' || !/^[-a-zA-Z0-9]{1,100}$/.test(x.id) || ids.has(x.id)) {
         throw Error('Invalid ID');
       }
       ids.add(x.id);
@@ -115,17 +129,12 @@ function valid(raw) {
     if (typeof x.title !== 'string' || !x.title.trim() || x.title.length > 200) throw Error('Invalid name');
   }
   for (const c of d.collections) {
-    if (c.categoryId !== null && !cats.has(c.categoryId)) throw Error('Invalid category');
+    if (c.categoryId !== null && !cats.has(c.categoryId)) throw Error('Invalid page');
   }
   for (const l of d.links) {
     if (!url(l.url) || (l.collectionId !== null && !cols.has(l.collectionId))) throw Error('Invalid link');
   }
-  for (const n of d.notes) {
-    if (typeof n.text !== 'string' || n.text.length > 100000 || !['home', ...cats, ...cols].includes(n.page)) {
-      throw Error('Invalid note');
-    }
-  }
-  return d;
+  return { version: 3, categories: d.categories, collections: d.collections, links: d.links, theme: d.theme, notes: d.notes };
 }
 
 function notice(s) {
@@ -144,11 +153,265 @@ async function persist() {
     );
   try {
     await queue;
-    return true;
   } catch {
     notice('Could not save. Export a backup.');
     return false;
   }
+  syncOut();
+  return true;
+}
+
+/* ---------- Shared storage: ~/Atlas/atlas.json + notes.md via the native host (native-host/), so Chrome and Brave share one copy ----------
+   chrome.storage.local stays as this browser's cache and the fallback when the host is not installed.
+   Parts: d = links/pages/collections (atlas.json), n = notes (notes.md). Theme stays per browser.
+   cfg.base holds hashes of what this browser and the files last agreed on, so a reconnect can tell
+   "only I changed", "only the files changed" and "both changed" (the only case that asks you). */
+const sync = {
+  mode: 'local', // local: no host | connecting | file: live | hold: waiting on you or an unreadable file
+  dir: '',
+  cfg: { linked: false, base: null },
+  sent: { d: null, n: null }, // normalized content the files hold, as far as this tab knows
+  inbox: { d: null }, // remote links/pages change waiting for a safe moment to render
+  reason: '',
+  resolve: null // pending conflict { plan, remote, msg }
+};
+
+const h53 = s => {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    a = Math.imul(a ^ c, 2654435761);
+    b = Math.imul(b ^ c, 1597334677);
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+};
+
+// Canonical text of the shared (non-notes, non-theme) part. Fixed key order keeps it stable across browsers.
+const sharedText = d =>
+  JSON.stringify(
+    {
+      version: 3,
+      categories: d.categories.map(({ id, title }) => ({ id, title })),
+      collections: d.collections.map(({ id, title, categoryId }) => ({ id, title, categoryId })),
+      links: d.links.map(({ id, title, url, collectionId }) => ({ id, title, url, collectionId }))
+    },
+    null,
+    2
+  ) + '\n';
+
+const parseShared = text => valid({ ...JSON.parse(text), theme: data.theme, notes: '' });
+const localParts = () => ({ d: sharedText(data), n: data.notes });
+const saveCfg = () => store.set(SYNC_KEY, sync.cfg);
+const pageExists = () => page === 'home' || data.categories.some(c => c.id === page) || data.collections.some(c => c.id === page);
+
+function markBase(k, text) {
+  sync.cfg.base = { ...(sync.cfg.base || {}), [k]: h53(text) };
+  saveCfg();
+}
+
+function storeLabel() {
+  return { local: 'STORE LOCAL', connecting: 'STORE LOCAL / LINKING', file: 'STORE FILE / SYNC', hold: 'STORE HOLD' }[sync.mode];
+}
+
+function syncExplain() {
+  const id = globalThis.chrome?.runtime?.id || '<EXTENSION_ID>';
+  if (sync.mode === 'file') return `Live. Files: ${sync.dir}/atlas.json and ${sync.dir}/notes.md`;
+  if (sync.mode === 'hold') return sync.reason;
+  if (!AtlasSync.supported) return 'Only available in the installed extension.';
+  if (AtlasSync.status === 'missing') return `Not installed. Run: python3 native-host/install.py --id ${id}`;
+  if (AtlasSync.status === 'lost') return 'Host disconnected. Retrying.';
+  return 'Connecting.';
+}
+
+function paintStore() {
+  if ($('#sbStore')) $('#sbStore').textContent = storeLabel();
+  if ($('#syncStatus')) $('#syncStatus').textContent = syncExplain();
+  if ($('#syncResolve')) $('#syncResolve').hidden = !sync.resolve;
+}
+
+function syncStatus(status) {
+  if (sync.mode === 'hold') return paintStore();
+  sync.mode = status === 'live' ? sync.mode : status === 'missing' || status === 'off' ? 'local' : 'connecting';
+  paintStore();
+}
+
+function syncHold(reason) {
+  sync.mode = 'hold';
+  sync.reason = reason;
+  paintStore();
+}
+
+function syncOut() {
+  if (sync.mode !== 'file') return;
+  const cur = localParts();
+  for (const k of ['d', 'n']) {
+    if (cur[k] === sync.sent[k]) continue;
+    const text = cur[k];
+    sync.sent[k] = text;
+    AtlasSync.write(k === 'd' ? 'data' : 'notes', text)
+      .then(() => {
+        if (sync.sent[k] === text) markBase(k, text);
+      })
+      .catch(() => {
+        // Force a retry on the next save; the reconnect reconcile covers the rest.
+        if (sync.sent[k] === text) sync.sent[k] = null;
+        notice('Shared file write failed. Edits are kept in this browser.');
+      });
+  }
+}
+
+const blankPart = (k, d) => (k === 'd' ? !d.categories.length && !d.collections.length && !d.links.length : !d.notes.trim());
+
+async function syncHello(msg) {
+  sync.dir = msg.dir || sync.dir;
+  sync.resolve = null;
+  let remote = null;
+  if (msg.data !== null) {
+    try {
+      remote = parseShared(msg.data);
+    } catch {
+      return syncHold(`${sync.dir}/atlas.json is not valid Atlas data. Sync is paused; fix or delete the file, then reconnect.`);
+    }
+  }
+  const L = localParts();
+  const R = { d: remote ? sharedText(remote) : null, n: msg.notes };
+  const B = sync.cfg.base;
+  const plan = {};
+  for (const k of ['d', 'n']) {
+    plan[k] =
+      R[k] === null ? 'push'
+      : L[k] === R[k] ? 'same'
+      : B && h53(L[k]) === B[k] ? 'pull'
+      : B && h53(R[k]) === B[k] ? 'push'
+      : !B && blankPart(k, k === 'd' ? remote : { notes: R.n }) ? 'push'
+      : !B && blankPart(k, data) ? 'pull'
+      : 'conflict';
+  }
+  if (Object.values(plan).includes('conflict')) {
+    sync.resolve = { plan, remote, msg };
+    syncHold('Shared files and this browser both have changes. Choose which to keep.');
+    return syncConflictDialog();
+  }
+  await syncApply(plan, remote, msg);
+}
+
+async function syncApply(plan, remote, msg) {
+  const R = { d: remote ? sharedText(remote) : null, n: msg.notes };
+  if (plan.d === 'pull') {
+    data.categories = remote.categories;
+    data.collections = remote.collections;
+    data.links = remote.links;
+    if (!pageExists()) page = 'home';
+  }
+  if (plan.n === 'pull') data.notes = R.n;
+  sync.sent = { d: plan.d === 'push' ? null : R.d, n: plan.n === 'push' ? null : R.n };
+  sync.mode = 'file';
+  sync.reason = '';
+  sync.resolve = null;
+  sync.cfg.linked = true;
+  const L = localParts();
+  for (const k of ['d', 'n']) if (plan[k] !== 'push') markBase(k, L[k]);
+  saveCfg();
+  const changed = plan.d === 'pull' || plan.n === 'pull';
+  if (changed) {
+    await persist();
+    render();
+  } else {
+    syncOut();
+    paintStore();
+  }
+}
+
+function syncConflictDialog() {
+  const { plan, remote, msg } = sync.resolve;
+  const sum = (links, cols, notes) => `${links} links, ${cols} collections, ${notes.length} note characters`;
+  modal(
+    'Shared files differ',
+    `<p class="hint">Atlas found shared data in ${esc(sync.dir)} that differs from this browser's data.</p>
+    <p class="hint"><b>Shared:</b> ${remote ? sum(remote.links.length, remote.collections.length, msg.notes ?? '') : sum(0, 0, msg.notes ?? '')}<br>
+    <b>This browser:</b> ${sum(data.links.length, data.collections.length, data.notes)}</p>
+    <p class="hint">Nothing is merged. The side you do not pick is saved to ${esc(sync.dir)}/atlas.backup.json (importable in Settings).</p>
+    <div class="actions">
+      <button class="danger" type="button" id="useMine">Overwrite shared</button>
+      <button class="primary" type="button" id="useShared">Use shared</button>
+    </div>`
+  );
+  const choose = async mine => {
+    const next = { ...plan };
+    for (const k of ['d', 'n']) if (next[k] === 'conflict') next[k] = mine ? 'push' : 'pull';
+    const loser = mine
+      ? { ...empty(), ...(remote || {}), theme: data.theme, notes: msg.notes ?? '' }
+      : data;
+    try {
+      await AtlasSync.write('backup', JSON.stringify(loser, null, 2));
+    } catch {
+      return notice('Could not write the backup file. Nothing changed.');
+    }
+    $('#dialog').close();
+    await syncApply(next, remote, msg);
+  };
+  $('#useMine').onclick = () => choose(true);
+  $('#useShared').onclick = () => choose(false);
+}
+
+function syncChanged(file, body) {
+  if (sync.mode !== 'file') return;
+  if (file === 'notes') return remoteNotes(body);
+  let next;
+  try {
+    next = parseShared(body);
+  } catch {
+    return notice('atlas.json changed on disk but is not valid. Ignoring it.');
+  }
+  const text = sharedText(next);
+  if (text === sharedText(data)) {
+    sync.sent.d = text;
+    return markBase('d', text);
+  }
+  sync.inbox.d = next;
+  drainInbox();
+}
+
+function drainInbox() {
+  const next = sync.inbox.d;
+  // Do not rebuild the page under an open dialog or a focused search box.
+  if (!next || $('#dialog').open || ['search', 'notesText'].includes(document.activeElement?.id)) return;
+  sync.inbox.d = null;
+  data.categories = next.categories;
+  data.collections = next.collections;
+  data.links = next.links;
+  const text = sharedText(data);
+  sync.sent.d = text;
+  markBase('d', text);
+  if (!pageExists()) page = 'home';
+  persist();
+  render();
+}
+
+function remoteNotes(body) {
+  if (body === data.notes) {
+    sync.sent.n = body;
+    return markBase('n', body);
+  }
+  if (noteTimer) return; // typing here right now: this tab's next save wins
+  data.notes = body;
+  sync.sent.n = body;
+  markBase('n', body);
+  persist();
+  const t = $('#notesText');
+  if (t) {
+    const a = t.selectionStart, b = t.selectionEnd;
+    t.value = body;
+    t.setSelectionRange(Math.min(a, body.length), Math.min(b, body.length));
+  }
+}
+
+function syncStart() {
+  if (!ext || !AtlasSync.supported) return;
+  $('#dialog').addEventListener('close', () => drainInbox());
+  AtlasSync.start({ onHello: syncHello, onChanged: syncChanged, onStatus: syncStatus, onError: m => notice(m) });
 }
 
 function flushNotes() {
@@ -312,7 +575,7 @@ async function wxRefresh(force = false) {
 /* ---------- Notes window: drag anywhere, resize height (width keeps its splitter) ---------- */
 const NOTES_MIN_H = 200;
 const STATUS_BAR = 30;
-let ui = { nx: null, ny: null, nh: 360 };
+let ui = { nx: null, ny: null, nh: 360, nw: 290, hidden: true }; // notes window layout; per browser, never shared
 let uiTimer = null;
 const narrow = () => matchMedia('(max-width:720px)').matches;
 const saveUi = () => {
@@ -321,7 +584,7 @@ const saveUi = () => {
 };
 
 function notesRect() {
-  const w = data.notesWidth;
+  const w = Math.max(220, Math.min(480, Number.isFinite(ui.nw) ? ui.nw : 290));
   const maxH = Math.max(NOTES_MIN_H, innerHeight - STATUS_BAR - 8);
   const h = Math.min(Math.max(Number.isFinite(ui.nh) ? ui.nh : 360, NOTES_MIN_H), maxH);
   const gutter = innerWidth >= 1700 ? 224 : 0;
@@ -374,9 +637,9 @@ function render() {
   document.body.classList.toggle('dark', data.theme === 'dark');
   document.body.classList.toggle('home-page', page === 'home');
   const categoryMarkup = data.categories.map((c,i) => '<div class="category"><div class="categoryhead">'+nav(c.id,c.title)+'<button class="iconbutton rail-edit" data-category="'+c.id+'" aria-label="Edit '+esc(c.title)+'">'+icon('edit')+'</button></div><div class="children">'+data.collections.filter(x=>x.categoryId===c.id).map(x=>nav(x.id,x.title)).join('')+'</div></div>').join('');
-  $('#app').innerHTML = `<div class="instrument-shell"><div class="optical-backdrop" aria-hidden="true"><div class="light-orb orb-amber"></div><div class="light-orb orb-crimson"></div><div class="light-orb orb-copper"></div><svg class="backdrop-architecture" viewBox="0 0 1200 1000" preserveAspectRatio="xMidYMid meet"><g class="architecture-static"><circle cx="650" cy="520" r="390"/><circle cx="650" cy="520" r="320"/><circle cx="650" cy="520" r="248"/><circle cx="650" cy="520" r="174"/><path d="M260 520h780M650 130v780M374 244l552 552M926 244 374 796"/><path class="architecture-dash" d="M650 130a390 390 0 0 1 390 390M650 910a390 390 0 0 1-390-390M650 200a320 320 0 0 0-320 320M970 520a320 320 0 0 1-320 320"/></g><g class="architecture-rotor"><circle cx="650" cy="520" r="430"/><path d="M650 78v28M650 934v28M208 520h28M1064 520h28M346 216l19 19M935 805l19 19M954 216l-19 19M365 805l-19 19"/><path d="M650 90v52M650 898v52M220 520h52M1028 520h52" stroke-width="1.5"/><circle cx="650" cy="90" r="4" class="architecture-node"/></g></svg><div class="horizon-beam"></div></div><header class="control-strip"><button class="brand" data-page="home" aria-label="Atlas home">${icon('atlas')}<span>ATLAS</span><small>PERSONAL SYSTEMS</small></button><div class="strip-divider"></div><div class="strip-context"><span class="live-dot"></span><span>ATLAS / ${esc(title()).toUpperCase()}</span><small>LOCAL WORKSPACE</small></div><div class="searchwrap">${icon('search')}<input class="search" id="search" type="search" aria-label="Search Atlas" placeholder="SEARCH INDEX" value="${esc(query)}"><kbd>/</kbd></div><div class="strip-telemetry"><span class="telemetry-label">LOCAL TIME</span><strong id="clock">--:--:--</strong><small id="date">---</small></div><button class="hardware-button" id="toggleNotes" aria-label="Toggle notes" aria-pressed="${!data.notesHidden}">${icon('note')}<span>NOTES</span></button><button class="hardware-button" data-settings>${icon('settings')}<span>CONFIG</span></button></header><div class="instrument-body"><aside class="instrument-rail"><div class="rail-mark">NAV<span>01</span></div>${nav('home','Home','home')}<div class="rail-rule"></div><div class="rail-caption">CATEGORIES</div><div class="categories">${categoryMarkup}</div><button class="rail-add" data-add-category>${icon('plus')}<span>NEW CATEGORY</span></button><div class="rail-bottom"><span>SYS</span><b>ONLINE</b></div></aside><main class="main-stage"><div class="stage-heading"><div class="stage-title-copy"><h1 class="eyebrow" id="pagetitle"><span>PERSONAL INFORMATION SYSTEM</span><span>// 0.5</span><span>//</span><b class="eyebrow-page" title="${esc(title())}">${esc(title())}</b></h1></div><div class="heading-instrument"><svg viewBox="0 0 180 180" aria-hidden="true"><circle cx="90" cy="90" r="69" class="heading-ring"/><circle cx="90" cy="90" r="52" class="heading-ring faint"/><circle cx="90" cy="90" r="36" class="heading-ring dashed"/><circle cx="90" cy="90" r="73" class="heading-degree"/><g class="heading-orbit"><ellipse cx="90" cy="90" rx="28" ry="78" transform="rotate(38 90 90)" class="heading-ring"/><circle cx="140" cy="39" r="3" class="heading-node"/></g><path d="M90 7v12M90 161v12M7 90h12M161 90h12M32 32l8 8M140 140l8 8M148 32l-8 8M40 140l-8 8" class="heading-cross"/></svg><div class="heading-readout"><b>ATLAS / CORE</b><span id="headingDate">-- / -- / ----</span><small>LOCAL / ACTIVE</small></div></div><section class="weather" id="weather" aria-label="Weather, ${WX_PLACE.label}">${wxMarkup()}</section><div class="stage-actions"><button class="hardware-button" id="addCollection">+ COLLECTION</button><button class="hardware-button primary" id="addLink">+ LINK</button></div></div><div class="stage-rule"><span></span><small>INTERFACE / ${String(data.links.length).padStart(3,'0')} ASSETS INDEXED</small><i></i></div><section class="content" id="content">${content()}</section>${window.Entropy ? Entropy.margins(page) : ''}</main></div>${data.notesHidden ? '' : notesPanel()}<footer class="statusbar" aria-hidden="true"><span class="sb-haz"></span><span class="live-dot"></span><span>ATLAS / MV3</span><span>STORE LOCAL</span><span class="sb-count">LINKS ${String(data.links.length).padStart(3,'0')} / COLLECTIONS ${String(data.collections.length).padStart(3,'0')}</span><span id="sbWx">WX ${wxStamp()}</span><span id="sbUp">TAB UP 00:00:00</span><span class="sb-plate">GRID 160PX / PLATE DRF-06</span><i class="sb-ticks"></i></footer></div>`;
+  $('#app').innerHTML = `<div class="instrument-shell"><div class="optical-backdrop" aria-hidden="true"><div class="light-orb orb-amber"></div><div class="light-orb orb-crimson"></div><div class="light-orb orb-copper"></div><svg class="backdrop-architecture" viewBox="0 0 1200 1000" preserveAspectRatio="xMidYMid meet"><g class="architecture-static"><circle cx="650" cy="520" r="390"/><circle cx="650" cy="520" r="320"/><circle cx="650" cy="520" r="248"/><circle cx="650" cy="520" r="174"/><path d="M260 520h780M650 130v780M374 244l552 552M926 244 374 796"/><path class="architecture-dash" d="M650 130a390 390 0 0 1 390 390M650 910a390 390 0 0 1-390-390M650 200a320 320 0 0 0-320 320M970 520a320 320 0 0 1-320 320"/></g><g class="architecture-rotor"><circle cx="650" cy="520" r="430"/><path d="M650 78v28M650 934v28M208 520h28M1064 520h28M346 216l19 19M935 805l19 19M954 216l-19 19M365 805l-19 19"/><path d="M650 90v52M650 898v52M220 520h52M1028 520h52" stroke-width="1.5"/><circle cx="650" cy="90" r="4" class="architecture-node"/></g></svg><div class="horizon-beam"></div></div><header class="control-strip"><button class="brand" data-page="home" aria-label="Atlas home">${icon('atlas')}<span>ATLAS</span><small>PERSONAL SYSTEMS</small></button><div class="strip-divider"></div><div class="strip-context"><span class="live-dot"></span><span>ATLAS / ${esc(title()).toUpperCase()}</span><small>LOCAL WORKSPACE</small></div><div class="searchwrap">${icon('search')}<input class="search" id="search" type="search" aria-label="Search Atlas" placeholder="SEARCH INDEX" value="${esc(query)}"><kbd>/</kbd></div><div class="strip-telemetry"><span class="telemetry-label">LOCAL TIME</span><strong id="clock">--:--:--</strong><small id="date">---</small></div><button class="hardware-button" id="toggleNotes" aria-label="Toggle notes" aria-pressed="${!ui.hidden}">${icon('note')}<span>NOTES</span></button><button class="hardware-button" data-settings>${icon('settings')}<span>CONFIG</span></button></header><div class="instrument-body"><aside class="instrument-rail"><div class="rail-mark">NAV<span>01</span></div>${nav('home','Home','home')}<div class="rail-rule"></div><div class="rail-caption">PAGES</div><div class="categories">${categoryMarkup}</div><button class="rail-add" data-add-category>${icon('plus')}<span>NEW PAGE</span></button><div class="rail-bottom"><span>SYS</span><b>ONLINE</b></div></aside><main class="main-stage"><div class="stage-heading"><div class="stage-title-copy"><h1 class="eyebrow" id="pagetitle"><span>PERSONAL INFORMATION SYSTEM</span><span>// 0.5</span><span>//</span><b class="eyebrow-page" title="${esc(title())}">${esc(title())}</b></h1></div><div class="heading-instrument"><svg viewBox="0 0 180 180" aria-hidden="true"><circle cx="90" cy="90" r="69" class="heading-ring"/><circle cx="90" cy="90" r="52" class="heading-ring faint"/><circle cx="90" cy="90" r="36" class="heading-ring dashed"/><circle cx="90" cy="90" r="73" class="heading-degree"/><g class="heading-orbit"><ellipse cx="90" cy="90" rx="28" ry="78" transform="rotate(38 90 90)" class="heading-ring"/><circle cx="140" cy="39" r="3" class="heading-node"/></g><path d="M90 7v12M90 161v12M7 90h12M161 90h12M32 32l8 8M140 140l8 8M148 32l-8 8M40 140l-8 8" class="heading-cross"/></svg><div class="heading-readout"><b>ATLAS / CORE</b><span id="headingDate">-- / -- / ----</span><small>LOCAL / ACTIVE</small></div></div><section class="weather" id="weather" aria-label="Weather, ${WX_PLACE.label}">${wxMarkup()}</section><div class="stage-actions"><button class="hardware-button" id="addCollection">+ COLLECTION</button><button class="hardware-button primary" id="addLink">+ LINK</button></div></div><div class="stage-rule"><span></span><small>INTERFACE / ${String(data.links.length).padStart(3,'0')} ASSETS INDEXED</small><i></i></div><section class="content" id="content">${content()}</section>${window.Entropy ? Entropy.margins(page) : ''}</main></div>${ui.hidden ? '' : notesPanel()}<footer class="statusbar" aria-hidden="true"><span class="sb-haz"></span><span class="live-dot"></span><span>ATLAS / MV3</span><span id="sbStore">${storeLabel()}</span><span class="sb-count">LINKS ${String(data.links.length).padStart(3,'0')} / COLLECTIONS ${String(data.collections.length).padStart(3,'0')}</span><span id="sbWx">WX ${wxStamp()}</span><span id="sbUp">TAB UP 00:00:00</span><span class="sb-plate">GRID 160PX / PLATE DRF-06</span><i class="sb-ticks"></i></footer></div>`;
   bind(); updateClock();
-  if (!data.notesHidden) notesApply();
+  if (!ui.hidden) notesApply();
   if (window.Entropy) Entropy.paint(page);
 }
 const T0=performance.now();
@@ -410,18 +673,29 @@ function content() {
   const col=data.collections.find(c=>c.id===page),cat=data.categories.find(c=>c.id===page);
   const collections=col?[]:data.collections.filter(c=>(cat?c.categoryId===cat.id:c.categoryId===null));
   const links=data.links.filter(l=>l.collectionId===(col?.id||null));
-  if(page==='home'&&!data.collections.length&&!data.links.length)return `<div class="home-instrument"><section class="hero-console"><div class="hero-copy"><div class="micro-label"><span class="live-dot"></span> SYSTEM READY / NO DATA LOSS</div><div class="hero-kicker">YOUR PERSONAL<br>INFORMATION SYSTEM</div><h2>Make space<br>for <em>discovery.</em></h2><p>Build a launch surface for the places, tools, and ideas you return to.</p></div><div class="orbital-instrument"><svg viewBox="0 0 320 320" aria-hidden="true"><circle cx="160" cy="160" r="116" class="orbit orbit-dash"/><circle cx="160" cy="160" r="91" class="orbit"/><circle cx="160" cy="160" r="64" class="orbit orbit-dash"/><ellipse cx="160" cy="160" rx="47" ry="132" transform="rotate(42 160 160)" class="orbit"/><ellipse cx="160" cy="160" rx="132" ry="47" transform="rotate(-28 160 160)" class="orbit orbit-faint"/><path d="M160 18v27M160 275v27M18 160h27M275 160h27M160 64v192M64 160h192" class="orbit-strong"/><circle cx="160" cy="160" r="5" class="orbit-core"/><circle cx="250" cy="74" r="4" class="orbit-node"/></svg><div class="orbit-readout"><span>ATLAS CORE</span><b>00 / 00</b><small>AWAITING INPUT</small></div><div class="orbit-coord">X 000.00<br>Y 000.00</div></div><div class="hero-foot"><span>FIG 01 / ORBITAL INDEX</span><span>OPTICAL NAVIGATION SYSTEM</span></div></section><section class="command-grid"><div class="command-head"><div><span class="micro-label">QUICK ACCESS / 000</span><h3>Launch bays</h3></div><span class="command-hint">EMPTY SLOTS READY FOR CONFIGURATION</span></div><div class="launch-bays">${[1,2,3].map(n=>`<article class="launch-bay"><div class="bay-index">0${n}</div><div class="bay-symbol">${['↗','⌘','◎'][n-1]}</div><div class="bay-copy"><b>UNASSIGNED BAY</b><span>Configure a collection or add a link</span></div><button class="bay-action" data-bay="${n}" aria-label="Configure launch bay ${n}">+</button><div class="bay-status">STANDBY</div></article>`).join('')}</div></section><section class="empty-telemetry"><div><span class="micro-label">SYSTEM TELEMETRY</span><b>LOCAL / PRIVATE</b><small>All data remains in this browser profile.</small></div><div><span class="micro-label">INDEX STATUS</span><b>0 COLLECTIONS // 0 LINKS</b><small>Awaiting your first saved destination.</small></div><div><span class="micro-label">INPUT CHANNEL</span><b>SEARCH / COMMAND</b><small>Press <kbd>/</kbd> to search your Atlas.</small></div></section></div>`;
+  if(page==='home'&&!data.collections.length&&!data.links.length)return `<div class="home-instrument"><section class="hero-console"><div class="hero-copy"><div class="micro-label"><span class="live-dot"></span> SYSTEM READY / NO DATA LOSS</div><div class="hero-kicker">YOUR PERSONAL<br>INFORMATION SYSTEM</div><h2>Make space<br>for <em>discovery.</em></h2><p>Build a launch surface for the places, tools, and ideas you return to.</p></div><div class="orbital-instrument"><svg viewBox="0 0 320 320" aria-hidden="true"><circle cx="160" cy="160" r="116" class="orbit orbit-dash"/><circle cx="160" cy="160" r="91" class="orbit"/><circle cx="160" cy="160" r="64" class="orbit orbit-dash"/><ellipse cx="160" cy="160" rx="47" ry="132" transform="rotate(42 160 160)" class="orbit"/><ellipse cx="160" cy="160" rx="132" ry="47" transform="rotate(-28 160 160)" class="orbit orbit-faint"/><path d="M160 18v27M160 275v27M18 160h27M275 160h27M160 64v192M64 160h192" class="orbit-strong"/><circle cx="160" cy="160" r="5" class="orbit-core"/><circle cx="250" cy="74" r="4" class="orbit-node"/></svg><div class="orbit-readout"><span>ATLAS CORE</span><b>00 / 00</b><small>AWAITING INPUT</small></div><div class="orbit-coord">X 000.00<br>Y 000.00</div></div><div class="hero-foot"><span>FIG 01 / ORBITAL INDEX</span><span>OPTICAL NAVIGATION SYSTEM</span></div></section><section class="command-grid"><div class="command-head"><div><span class="micro-label">QUICK ACCESS / 000</span><h3>Launch bays</h3></div><span class="command-hint">EMPTY SLOTS READY FOR CONFIGURATION</span></div><div class="launch-bays">${[1,2,3].map(n=>`<article class="launch-bay"><div class="bay-index">0${n}</div><div class="bay-symbol">${['↗','⌘','◎'][n-1]}</div><div class="bay-copy"><b>UNASSIGNED BAY</b><span>Configure a collection or add a link</span></div><button class="bay-action" data-bay="${n}" aria-label="Configure launch bay ${n}">+</button><div class="bay-status">STANDBY</div></article>`).join('')}</div></section><section class="empty-telemetry"><div><span class="micro-label">SYSTEM TELEMETRY</span><b>LOCAL / PRIVATE</b><small>All data stays on this computer.</small></div><div><span class="micro-label">INDEX STATUS</span><b>0 COLLECTIONS // 0 LINKS</b><small>Awaiting your first saved destination.</small></div><div><span class="micro-label">INPUT CHANNEL</span><b>SEARCH / COMMAND</b><small>Press <kbd>/</kbd> to search your Atlas.</small></div></section></div>`;
   const ghosts = col ? Math.max(3, 4 - links.length) : 0;
-  return `<div class="toolbar">${col?`${ext?'<button id="launch" class="hardware-button">OPEN ALL ↗</button>':''}<button data-collection="${col.id}" class="hardware-button">EDIT COLLECTION</button>`:cat?`<button data-category="${cat.id}" class="hardware-button">EDIT CATEGORY</button>`:''}</div>${collections.length?`<h2 class="sectionlabel">COLLECTIONS <span class="sectioncount">${collections.length}</span></h2><div class="grid">${collections.map(colcard).join('')}</div>`:''}${!cat&&(links.length||col)?`<h2 class="sectionlabel">LINKS <span class="sectioncount">${links.length}</span></h2><div class="grid links-grid">${links.map((l,i)=>linkcard(l,i+1)).join('')}${Array.from({length:ghosts},(_,i)=>'<button class="ghost-bay" data-ghost-add><span class="ghost-index">'+String(links.length+i+1).padStart(2,'0')+'</span><b>UNASSIGNED SLOT</b><small>ADD LINK / EXPAND RACK</small><i>+</i></button>').join('')}</div>`:''}${!collections.length&&!links.length&&!col?'<div class="empty-panel"><span class="micro-label">NO ASSETS IN THIS SECTOR</span><h2>Nothing indexed here yet.</h2><p>Add a collection or link to populate this workspace.</p></div>':''}`;
+  const up = col ? data.categories.find(c => c.id === col.categoryId) : null;
+  const back = col ? `<button class="hardware-button back" data-page="${up ? up.id : 'home'}" aria-label="Back to ${esc(up ? up.title : 'Home')}"><span aria-hidden="true">←</span><span class="back-label">${esc(up ? up.title : 'Home').toUpperCase()}</span></button>` : '';
+  return `<div class="toolbar">${back}${col?`${ext?'<button id="launch" class="hardware-button">OPEN ALL ↗</button>':''}<button data-collection="${col.id}" class="hardware-button">EDIT COLLECTION</button>`:cat?`<button data-category="${cat.id}" class="hardware-button">EDIT PAGE</button>`:''}</div>${collections.length?`<h2 class="sectionlabel">COLLECTIONS <span class="sectioncount">${collections.length}</span></h2><div class="grid">${collections.map(colcard).join('')}</div>`:''}${!cat&&(links.length||col)?`<h2 class="sectionlabel">LINKS <span class="sectioncount">${links.length}</span></h2><div class="grid links-grid">${links.map((l,i)=>linkcard(l,i+1)).join('')}${Array.from({length:ghosts},(_,i)=>'<button class="ghost-bay" data-ghost-add><span class="ghost-index">'+String(links.length+i+1).padStart(2,'0')+'</span><b>UNASSIGNED SLOT</b><small>ADD LINK / EXPAND RACK</small><i>+</i></button>').join('')}</div>`:''}${!collections.length&&!links.length&&!col?'<div class="empty-panel"><span class="micro-label">NO ASSETS IN THIS SECTOR</span><h2>Nothing indexed here yet.</h2><p>Add a collection or link to populate this workspace.</p></div>':''}`;
+}
+
+// The single notes file yields at most one hit: the first line containing the query.
+function notesHit(q) {
+  const i = data.notes.toLowerCase().indexOf(q);
+  if (i < 0) return [];
+  const a = data.notes.lastIndexOf('\n', i) + 1;
+  const e = data.notes.indexOf('\n', i);
+  return [{ id: 'notes', type: 'Notes', title: data.notes.slice(a, e < 0 ? undefined : e).trim() || 'Notes' }];
 }
 
 function searchResults() {
   const q = query.toLowerCase();
   const items = [
-    ...data.categories.map(x => ({ ...x, type: 'Category', page: x.id })),
+    ...data.categories.map(x => ({ ...x, type: 'Page', page: x.id })),
     ...data.collections.map(x => ({ ...x, type: 'Collection', page: x.id })),
     ...data.links.map(x => ({ ...x, type: 'Link' })),
-    ...data.notes.map(x => ({ ...x, title: x.text, type: 'Note' }))
+    ...notesHit(q)
   ]
     .filter(x => (x.title + ' ' + (x.url || '')).toLowerCase().includes(q))
     .slice(0, 60);
@@ -433,7 +707,7 @@ function searchResults() {
           .map(x =>
             x.type === 'Link'
               ? `<a class="result" href="${esc(x.url)}">${icon('link')}<span>${esc(x.title)}</span><small>Link</small></a>`
-              : `<button class="result" data-${x.type === 'Note' ? 'note-page' : 'page'}="${x.page}">${icon(x.type === 'Note' ? 'note' : 'folder')}<span>${esc(x.title.slice(0, 140))}</span><small>${x.type}</small></button>`
+              : `<button class="result" ${x.type === 'Notes' ? 'data-open-notes' : `data-page="${x.page}"`}>${icon(x.type === 'Notes' ? 'note' : 'folder')}<span>${esc(x.title.slice(0, 140))}</span><small>${x.type}</small></button>`
           )
           .join('') || '<div class="empty">No results</div>'
       }
@@ -444,25 +718,19 @@ function notesPanel() {
   const r = notesRect();
   return `
     <aside class="notes" style="--notes-width:${r.w}px;--nx:${r.x}px;--ny:${r.y}px;--nh:${r.h}px">
-      <div class="splitter" id="splitter" role="separator" aria-label="Resize notes width" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="480" aria-valuenow="${data.notesWidth}" tabindex="0"></div>
+      <div class="splitter" id="splitter" role="separator" aria-label="Resize notes width" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="480" aria-valuenow="${r.w}" tabindex="0"></div>
       <div class="noteshead" id="notesHead">
         <button class="iconbutton notes-grip" id="notesGrip" aria-label="Move notes. Arrow keys move, Shift for larger steps">${icon('grip')}</button>
         <h2>Notes</h2>
         <div>
-          <button class="iconbutton" id="addNote" aria-label="Add note">${icon('plus')}</button>
           <button class="iconbutton" id="hideNotes" aria-label="Hide notes">${icon('close')}</button>
         </div>
       </div>
-      <div class="notes-list">${data.notes
-        .filter(n => n.page === page)
-        .map(
-          n => `
+      <div class="notes-list">
         <div class="note">
-          <textarea data-note="${n.id}" aria-label="Note" placeholder="Note" maxlength="100000">${esc(n.text)}</textarea>
-          <button class="iconbutton" data-delete-note="${n.id}" aria-label="Delete note">${icon('close')}</button>
-        </div>`
-        )
-        .join('')}</div>
+          <textarea id="notesText" aria-label="Notes" placeholder="Notes" maxlength="${NOTES_MAX}">${esc(data.notes)}</textarea>
+        </div>
+      </div>
       <div class="notes-resize" id="notesResize" role="separator" aria-label="Resize notes height" aria-orientation="horizontal" aria-valuemin="${NOTES_MIN_H}" aria-valuemax="${Math.round(r.maxH)}" aria-valuenow="${Math.round(r.h)}" tabindex="0"></div>
     </aside>`;
 }
@@ -485,7 +753,7 @@ async function finish() {
 function categoryEditor(id) {
   const c = data.categories.find(x => x.id === id);
   modal(
-    c ? 'Edit category' : 'New category',
+    c ? 'Edit page' : 'New page',
     `<form id="form">
       <label>Name<input name="title" value="${esc(c?.title || '')}" maxlength="120" required></label>
       <div class="actions">
@@ -505,12 +773,9 @@ function categoryEditor(id) {
   };
   if (c) {
     $('#remove').onclick = () =>
-      confirmDelete('Delete category?', 'Collections move to Home.', async () => {
+      confirmDelete('Delete page?', 'Collections move to Home.', async () => {
         data.collections.forEach(x => {
           if (x.categoryId === id) x.categoryId = null;
-        });
-        data.notes.forEach(n => {
-          if (n.page === id) n.page = 'home';
         });
         data.categories = data.categories.filter(x => x.id !== id);
         if (page === id) page = 'home';
@@ -525,7 +790,7 @@ function collectionEditor(id) {
     c ? 'Edit collection' : 'New collection',
     `<form id="form">
       <label>Name<input name="title" value="${esc(c?.title || '')}" maxlength="120" required></label>
-      <label>Category
+      <label>Page
         <select name="categoryId">
           <option value="">Home</option>
           ${data.categories.map(x => `<option value="${x.id}" ${(c ? c.categoryId === x.id : page === x.id) ? 'selected' : ''}>${esc(x.title)}</option>`).join('')}
@@ -549,12 +814,9 @@ function collectionEditor(id) {
   };
   if (c) {
     $('#remove').onclick = () =>
-      confirmDelete('Delete collection?', 'Links and notes move to Home.', async () => {
+      confirmDelete('Delete collection?', 'Links move to Home.', async () => {
         data.links.forEach(l => {
           if (l.collectionId === id) l.collectionId = null;
-        });
-        data.notes.forEach(n => {
-          if (n.page === id) n.page = 'home';
         });
         data.collections = data.collections.filter(x => x.id !== id);
         if (page === id) page = 'home';
@@ -639,11 +901,26 @@ function settings() {
         <option value="dark" ${data.theme === 'dark' ? 'selected' : ''}>Carbon (Dark)</option>
       </select>
     </label>
+    <div class="syncbox">
+      <span class="synclabel">Shared storage</span>
+      <p class="hint" id="syncStatus">${esc(syncExplain())}</p>
+      <div class="settingsrow">
+        <button id="syncReconnect">Reconnect</button>
+        <button id="syncResolve" ${sync.resolve ? '' : 'hidden'}>Resolve</button>
+      </div>
+    </div>
     <div class="settingsrow">
       <button id="export">Export</button>
       <button id="import">Import</button>
     </div>`
   );
+  $('#syncReconnect').onclick = () => {
+    if (!AtlasSync.supported) return;
+    if (sync.mode === 'hold' && !sync.resolve) sync.mode = 'connecting';
+    AtlasSync.reconnect();
+    paintStore();
+  };
+  $('#syncResolve').onclick = () => sync.resolve && syncConflictDialog();
   $('#theme').onchange = async e => {
     data.theme = e.target.value;
     if (await persist()) render();
@@ -690,7 +967,7 @@ function mobileNav() {
     ${data.categories.map(c => nav(c.id, c.title)).join('')}
     ${data.collections.map(c => nav(c.id, c.title)).join('')}
     <div class="settingsrow">
-      <button id="mobileCategory">+ Category</button>
+      <button id="mobileCategory">+ Page</button>
       <button id="mobileSettings">Settings</button>
     </div>`
   );
@@ -710,12 +987,14 @@ function bindContent() {
   document.querySelectorAll('[data-collection]').forEach(b => (b.onclick = () => collectionEditor(b.dataset.collection)));
   document.querySelectorAll('[data-link]').forEach(b => (b.onclick = () => linkEditor(b.dataset.link)));
   document.querySelectorAll('[data-ghost-add]').forEach(b => (b.onclick = () => linkEditor()));
-  document.querySelectorAll('[data-note-page]').forEach(
+  document.querySelectorAll('[data-open-notes]').forEach(
     b =>
       (b.onclick = () => {
-        data.notesHidden = false;
-        go(b.dataset.notePage);
-        persist();
+        ui.hidden = false;
+        saveUi();
+        query = '';
+        render();
+        $('#notesText')?.focus();
       })
   );
   if ($('#addCollection')) $('#addCollection').onclick = () => collectionEditor();
@@ -738,54 +1017,39 @@ function bind() {
     bindContent();
   };
 
-  const toggle = async () => {
+  $('#search').onblur = drainInbox;
+
+  const toggle = () => {
     flushNotes();
-    data.notesHidden = !data.notesHidden;
+    ui.hidden = !ui.hidden;
     render();
-    await persist();
+    saveUi();
   };
   $('#toggleNotes').onclick = toggle;
   if ($('#hideNotes')) $('#hideNotes').onclick = toggle;
 
-  if ($('#addNote')) {
-    $('#addNote').onclick = async () => {
-      flushNotes();
-      data.notes.push({ id: uuid(), page, text: '' });
-      render();
-      await persist();
-      const ts = document.querySelectorAll('[data-note]');
-      ts[ts.length - 1]?.focus();
-    };
-  }
-
-  document.querySelectorAll('[data-note]').forEach(t => {
-    t.oninput = () => {
-      const n = data.notes.find(n => n.id === t.dataset.note);
-      n.text = t.value;
+  const nt = $('#notesText');
+  if (nt) {
+    nt.oninput = () => {
+      data.notes = nt.value;
       clearTimeout(noteTimer);
       noteTimer = setTimeout(() => {
         noteTimer = null;
         persist();
       }, 350);
     };
-    t.onblur = flushNotes;
-  });
-
-  document.querySelectorAll('[data-delete-note]').forEach(
-    b =>
-      (b.onclick = () =>
-        confirmDelete('Delete note?', '', async () => {
-          data.notes = data.notes.filter(n => n.id !== b.dataset.deleteNote);
-          await finish();
-        }))
-  );
+    nt.onblur = () => {
+      flushNotes();
+      drainInbox();
+    };
+  }
 
   const splitter = $('#splitter');
   if (splitter) {
     const widen = (w, right) => {
       const r = notesRect();
-      data.notesWidth = Math.max(220, Math.min(480, w));
-      ui.nx = right - data.notesWidth;
+      ui.nw = Math.max(220, Math.min(480, w));
+      ui.nx = right - ui.nw;
       ui.ny = r.y;
       ui.nh = r.h;
       notesApply(true);
@@ -798,7 +1062,6 @@ function bind() {
       splitter.onpointermove = ev => widen(r.w + start - ev.clientX, right);
       const done = () => {
         splitter.onpointermove = null;
-        persist();
         saveUi();
       };
       splitter.onpointerup = done;
@@ -809,7 +1072,6 @@ function bind() {
         e.preventDefault();
         const r = notesRect();
         widen(r.w + (e.key === 'ArrowLeft' ? 20 : -20), r.x + r.w);
-        persist();
         saveUi();
       }
     };
@@ -934,25 +1196,35 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', flushNotes);
 
 async function init() {
+  let raw = null;
+  let loadFailed = false;
   try {
-    const raw = ext ? (await chrome.storage.local.get(KEY))[KEY] : JSON.parse(localStorage.getItem(KEY) || 'null');
+    raw = ext ? (await chrome.storage.local.get(KEY))[KEY] : JSON.parse(localStorage.getItem(KEY) || 'null');
     if (raw) {
       data = valid(raw);
-      if (raw.version === 1) await persist();
+      if (raw.version !== 3) await persist();
     }
   } catch {
+    loadFailed = true;
     notice('Could not load data');
   }
-  const savedUi = await store.get(UI_KEY);
-  if (savedUi && typeof savedUi === 'object') {
-    for (const k of ['nx', 'ny', 'nh']) if (Number.isFinite(savedUi[k])) ui[k] = savedUi[k];
-  }
+  const savedUi = (await store.get(UI_KEY)) || {};
+  for (const k of ['nx', 'ny', 'nh', 'nw']) if (Number.isFinite(savedUi[k])) ui[k] = savedUi[k];
+  // Panel state used to live in the data blob; carry it over once.
+  if (typeof savedUi.hidden === 'boolean') ui.hidden = savedUi.hidden;
+  else if (typeof raw?.notesHidden === 'boolean') ui.hidden = raw.notesHidden;
+  if (!Number.isFinite(savedUi.nw) && Number.isFinite(raw?.notesWidth)) ui.nw = raw.notesWidth;
+  const cfg = await store.get(SYNC_KEY);
+  if (cfg && typeof cfg === 'object') sync.cfg = { linked: !!cfg.linked, base: cfg.base && typeof cfg.base === 'object' ? cfg.base : null };
   const cached = await store.get(WX_KEY);
   if (cached && Number.isFinite(cached.ts) && wxOk(cached.d)) {
     wx = { ts: cached.ts, d: cached.d };
     wxState = Date.now() - cached.ts < WX_FRESH ? 'live' : 'cached';
   }
+  // Never link to the shared files with data this browser failed to read: an empty copy could overwrite them.
+  if (loadFailed) syncHold('Local data could not be read, so sync is off to protect the shared files.');
   render();
+  if (!loadFailed) syncStart();
   /* decoration waits for the first paint so it never delays content */
   if (window.Entropy) requestAnimationFrame(() => requestAnimationFrame(() => Entropy.boot()));
   wxRefresh();
@@ -962,7 +1234,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) wxRefresh();
 });
 window.addEventListener('resize', () => {
-  if (!data.notesHidden) requestAnimationFrame(() => notesApply(true));
+  if (!ui.hidden) requestAnimationFrame(() => notesApply(true));
 });
 setInterval(updateClock,1000);
 setInterval(() => wxRefresh(), 30000);
