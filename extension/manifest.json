@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Personal Atlas",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "A personal new-tab workspace for links, collections, and notes.",
   "chrome_url_overrides": {
     "newtab": "index.html"
@@ -9,7 +9,8 @@
   "permissions": [
     "storage",
     "tabs",
-    "tabGroups"
+    "tabGroups",
+    "nativeMessaging"
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'"
